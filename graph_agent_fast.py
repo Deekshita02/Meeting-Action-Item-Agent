@@ -32,7 +32,10 @@ def grounding_check(state: GraphState) -> dict:
             suspicious = True
         if deadline and _norm(deadline) not in transcript:
             suspicious = True
-    return {"approved": not suspicious, "issues": []}
+    # A revision of flagged output always goes back to the reviewer.
+    if suspicious or state["iteration"] > 1:
+        return {"approved": False, "issues": []}
+    return {"approved": True, "issues": [], "review_status": "not_required"}
 
 
 def route_after_grounding(state: GraphState) -> str:
@@ -44,7 +47,7 @@ def route_after_grounding(state: GraphState) -> str:
 
 def route_after_review(state: GraphState) -> str:
     result = state["result"]
-    if result is None or not result.success or state["approved"]:
+    if result is None or not result.success or state["approved"] or state["review_error"]:
         return END
     if state["iteration"] > MAX_REVISIONS:
         return END
@@ -71,10 +74,13 @@ def extract_with_review_fast(transcript: str) -> RunResult:
     final = fast_app.invoke({
         "transcript": transcript, "result": None, "issues": [],
         "approved": False, "iteration": 0, "review_error": None,
+        "review_status": "not_reviewed",
     })
     result = final["result"]
     result.latency_seconds = time.time() - start
     result.review_rounds = final["iteration"]
+    result.review_status = final["review_status"]
+    result.review_issues = final["issues"]
     if result.success and not final["approved"] and final["issues"]:
         result.unclear_mentions = list(result.unclear_mentions) + [
             f"Reviewer flagged: {i}" for i in final["issues"]

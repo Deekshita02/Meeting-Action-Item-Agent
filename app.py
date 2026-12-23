@@ -1,3 +1,4 @@
+import uuid
 import streamlit as st
 from agent import save_approved_items
 from graph_agent_fast import extract_with_review_fast as extract_action_items
@@ -49,6 +50,8 @@ if run_clicked:
         with st.spinner("Extracting..."):
             st.session_state.result = extract_action_items(transcript)
             st.session_state.approved_count = 0
+            # new widget keys, so ticks from an earlier run never carry over
+            st.session_state.run_id = uuid.uuid4().hex
 
 result = st.session_state.result
 
@@ -71,6 +74,14 @@ if result is not None:
                     st.write(f"- {m}")
 
         st.subheader("Review before approving")
+        run_id = st.session_state.run_id
+        can_save = True
+        if result.review_status == "not_reviewed":
+            st.warning("⚠️ NOT REVIEWED: the reviewer failed. Check every item against the transcript.")
+            can_save = st.checkbox("I understand these items were not reviewed", key=f"ack_{run_id}")
+        elif result.review_status == "flagged":
+            st.warning("The reviewer still has concerns:\n\n" + "\n".join(f"- {i}" for i in result.review_issues))
+
         approved_items = []
         for i, item in enumerate(result.action_items):
             with st.container(border=True):
@@ -83,12 +94,14 @@ if result is not None:
                         f"Confidence: {item.get('confidence', 0):.2f}"
                     )
                 with c2:
-                    approve = st.checkbox("Approve", key=f"approve_{i}")
+                    approve = st.checkbox("Approve", key=f"approve_{run_id}_{i}")
                 if approve:
                     approved_items.append(item)
 
-        if st.button(f"Save {len(approved_items)} approved item(s)", disabled=len(approved_items) == 0):
-            n = save_approved_items(approved_items)
+        if st.button(f"Save {len(approved_items)} approved item(s)", disabled=not can_save or len(approved_items) == 0):
+            n = save_approved_items(
+                [{**item, "review_status": result.review_status} for item in approved_items]
+            )
             st.session_state.approved_count += n
             st.success(f"Saved {n} approved item(s) to the task log.")
 
