@@ -1,0 +1,241 @@
+diff --git a/agent.py b/agent.py
+index f26267e..a746451 100644
+--- a/agent.py
++++ b/agent.py
+@@ -80,6 +80,9 @@ class RunResult:
+     output_tokens: int = 0
+     error: Optional[str] = None
+     raw_response: Optional[str] = None
++    # "not_required" | "passed" | "flagged" | "not_reviewed" (safe default)
++    review_status: str = "not_reviewed"
++    review_issues: list = field(default_factory=list)
+ 
+ 
+ def _validate_schema(data: dict) -> Optional[str]:
+diff --git a/app.py b/app.py
+index a88368a..f626a82 100644
+--- a/app.py
++++ b/app.py
+@@ -1,3 +1,4 @@
++import uuid
+ import streamlit as st
+ from agent import save_approved_items
+ from graph_agent_fast import extract_with_review_fast as extract_action_items
+@@ -49,6 +50,8 @@ if run_clicked:
+         with st.spinner("Extracting..."):
+             st.session_state.result = extract_action_items(transcript)
+             st.session_state.approved_count = 0
++            # new widget keys, so ticks from an earlier run never carry over
++            st.session_state.run_id = uuid.uuid4().hex
+ 
+ result = st.session_state.result
+ 
+@@ -71,6 +74,14 @@ if result is not None:
+                     st.write(f"- {m}")
+ 
+         st.subheader("Review before approving")
++        run_id = st.session_state.run_id
++        can_save = True
++        if result.review_status == "not_reviewed":
++            st.warning("⚠️ NOT REVIEWED: the reviewer failed. Check every item against the transcript.")
++            can_save = st.checkbox("I understand these items were not reviewed", key=f"ack_{run_id}")
++        elif result.review_status == "flagged":
++            st.warning("The reviewer still has concerns:\n\n" + "\n".join(f"- {i}" for i in result.review_issues))
++
+         approved_items = []
+         for i, item in enumerate(result.action_items):
+             with st.container(border=True):
+@@ -83,12 +94,14 @@ if result is not None:
+                         f"Confidence: {item.get('confidence', 0):.2f}"
+                     )
+                 with c2:
+-                    approve = st.checkbox("Approve", key=f"approve_{i}")
++                    approve = st.checkbox("Approve", key=f"approve_{run_id}_{i}")
+                 if approve:
+                     approved_items.append(item)
+ 
+-        if st.button(f"Save {len(approved_items)} approved item(s)", disabled=len(approved_items) == 0):
+-            n = save_approved_items(approved_items)
++        if st.button(f"Save {len(approved_items)} approved item(s)", disabled=not can_save or len(approved_items) == 0):
++            n = save_approved_items(
++                [{**item, "review_status": result.review_status} for item in approved_items]
++            )
+             st.session_state.approved_count += n
+             st.success(f"Saved {n} approved item(s) to the task log.")
+ 
+diff --git a/graph_agent.py b/graph_agent.py
+index 1e5e723..a1270dc 100644
+--- a/graph_agent.py
++++ b/graph_agent.py
+@@ -9,6 +9,7 @@ quota errors (429) are NOT retried because waiting seconds can't fix them.
+ import os
+ import json
+ import time
++import logging
+ from typing import TypedDict, List, Optional
+ 
+ from google import genai
+@@ -74,11 +75,15 @@ class GraphState(TypedDict):
+     approved: bool
+     iteration: int
+     review_error: Optional[str]
++    review_status: str
+ 
+ 
+ def _get_client():
+     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+-    return genai.Client(api_key=api_key) if api_key else None
++    return genai.Client(
++        api_key=api_key,
++        http_options=genai_types.HttpOptions(timeout=30_000),  # milliseconds
++    ) if api_key else None
+ 
+ 
+ def extractor(state: GraphState) -> dict:
+@@ -123,23 +128,30 @@ def reviewer(state: GraphState) -> dict:
+             if text.startswith("json"):
+                 text = text[4:]
+         review = json.loads(text)
+-        issues = []
+-        for i in review.get("issues", []):
+-            if isinstance(i, dict) and i.get("type") in valid_types:
+-                issues.append(f"{i['type']}: {i.get('item', '')} - {i.get('fix', '')}")
++        # Anything we can't read as a clear verdict is NOT an approval.
++        found = review.get("issues") if isinstance(review, dict) else None
++        if not isinstance(found, list):
++            raise ValueError("reviewer reply has no 'issues' list")
++        if any(not isinstance(i, dict) or i.get("type") not in valid_types for i in found):
++            raise ValueError("reviewer reply has an unrecognised issue")
++        if not found and not isinstance(review.get("approved"), bool):
++            raise ValueError("reviewer reply has no verdict")
++        issues = [f"{i['type']}: {i.get('item', '')} - {i.get('fix', '')}" for i in found]
+         # No confirmed issues means approved, even if the model contradicted itself.
+-        approved = len(issues) == 0
+-        return {"approved": approved, "issues": issues, "review_error": None}
++        return {"approved": not issues, "issues": issues, "review_error": None,
++                "review_status": "flagged" if issues else "passed"}
+     except Exception as e:
+-        # Fail open: if the reviewer breaks, keep the original extraction.
+-        return {"approved": True, "issues": [], "review_error": str(e)}
++        # Fail closed: keep the extraction, but mark it as not reviewed.
++        logging.info(json.dumps({"event": "review_failed", "error_type": type(e).__name__}))
++        return {"approved": False, "issues": [], "review_error": str(e),
++                "review_status": "not_reviewed"}
+ 
+ 
+ def route_after_review(state: GraphState) -> str:
+     result = state["result"]
+     if result is None or not result.success:
+         return END
+-    if state["approved"]:
++    if state["approved"] or state["review_error"]:
+         return END
+     if state["iteration"] > MAX_REVISIONS:
+         return END
+@@ -164,10 +176,13 @@ def extract_with_review(transcript: str) -> RunResult:
+     final = graph_app.invoke({
+         "transcript": transcript, "result": None, "issues": [],
+         "approved": False, "iteration": 0, "review_error": None,
++        "review_status": "not_reviewed",
+     })
+     result = final["result"]
+     result.latency_seconds = time.time() - start
+     result.review_rounds = final["iteration"]
++    result.review_status = final["review_status"]
++    result.review_issues = final["issues"]
+     if result.success and not final["approved"] and final["issues"]:
+         result.unclear_mentions = list(result.unclear_mentions) + [
+             f"Reviewer flagged: {i}" for i in final["issues"]
+diff --git a/graph_agent_fast.py b/graph_agent_fast.py
+index 316a389..d627523 100644
+--- a/graph_agent_fast.py
++++ b/graph_agent_fast.py
+@@ -32,7 +32,10 @@ def grounding_check(state: GraphState) -> dict:
+             suspicious = True
+         if deadline and _norm(deadline) not in transcript:
+             suspicious = True
+-    return {"approved": not suspicious, "issues": []}
++    # A revision of flagged output always goes back to the reviewer.
++    if suspicious or state["iteration"] > 1:
++        return {"approved": False, "issues": []}
++    return {"approved": True, "issues": [], "review_status": "not_required"}
+ 
+ 
+ def route_after_grounding(state: GraphState) -> str:
+@@ -44,7 +47,7 @@ def route_after_grounding(state: GraphState) -> str:
+ 
+ def route_after_review(state: GraphState) -> str:
+     result = state["result"]
+-    if result is None or not result.success or state["approved"]:
++    if result is None or not result.success or state["approved"] or state["review_error"]:
+         return END
+     if state["iteration"] > MAX_REVISIONS:
+         return END
+@@ -71,10 +74,13 @@ def extract_with_review_fast(transcript: str) -> RunResult:
+     final = fast_app.invoke({
+         "transcript": transcript, "result": None, "issues": [],
+         "approved": False, "iteration": 0, "review_error": None,
++        "review_status": "not_reviewed",
+     })
+     result = final["result"]
+     result.latency_seconds = time.time() - start
+     result.review_rounds = final["iteration"]
++    result.review_status = final["review_status"]
++    result.review_issues = final["issues"]
+     if result.success and not final["approved"] and final["issues"]:
+         result.unclear_mentions = list(result.unclear_mentions) + [
+             f"Reviewer flagged: {i}" for i in final["issues"]
+diff --git a/test_reviewer_failure.py b/test_reviewer_failure.py
+new file mode 100644
+index 0000000..503dda6
+--- /dev/null
++++ b/test_reviewer_failure.py
+@@ -0,0 +1,48 @@
++"""Reviewer failure tests. No API key or network needed: pytest -q"""
++from types import SimpleNamespace
++
++import pytest
++
++import graph_agent
++import graph_agent_fast
++from agent import RunResult
++
++ITEMS = [{"task": "Send deck", "owner": "Nobody", "deadline": None, "confidence": 0.9}]
++
++
++def run(monkeypatch, *replies):
++    """Fake the extractor and feed the reviewer one reply per call."""
++    queue = list(replies)
++
++    def review(*args, **kwargs):
++        reply = queue.pop(0)
++        if isinstance(reply, Exception):
++            raise reply
++        return SimpleNamespace(text=reply)
++
++    monkeypatch.setattr(graph_agent, "_get_client", lambda: None)
++    monkeypatch.setattr(graph_agent, "_generate_with_backoff", review)
++    monkeypatch.setattr(graph_agent, "_extract_with_backoff",
++                        lambda *a: RunResult(success=True, action_items=ITEMS))
++    return graph_agent_fast.extract_with_review_fast("Raj: I'll send the deck.")
++
++
++@pytest.mark.parametrize("reply", [
++    TimeoutError("timed out"), RuntimeError("429"), "", "not json", "[]", "{}",
++    '{"issues": []}', '{"approved": false, "issues": [{"type": "OTHER"}]}',
++])
++def test_broken_reviewer_is_not_approval(monkeypatch, reply):
++    result = run(monkeypatch, reply)
++    assert result.review_status == "not_reviewed"
++    assert result.action_items == ITEMS
++    assert result.review_rounds == 1
++
++
++def test_clean_verdict_passes(monkeypatch):
++    assert run(monkeypatch, '{"approved": true, "issues": []}').review_status == "passed"
++
++
++def test_failure_after_a_flag(monkeypatch):
++    flag = '{"approved": false, "issues": [{"type": "UNGROUNDED_OWNER"}]}'
++    result = run(monkeypatch, flag, TimeoutError())
++    assert result.review_status == "not_reviewed"
