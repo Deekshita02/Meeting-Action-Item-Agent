@@ -1,4 +1,5 @@
 import uuid
+from dataclasses import replace
 import streamlit as st
 from agent import save_approved_items
 from graph_agent_fast import extract_with_review_fast as extract_action_items
@@ -75,6 +76,8 @@ if result is not None:
 
         st.subheader("Review before approving")
         run_id = st.session_state.run_id
+        if st.checkbox("Demo: simulate reviewer failure", key=f"sim_{run_id}"):
+            result = replace(result, review_status="not_reviewed")
         can_save = True
         if result.review_status == "not_reviewed":
             st.warning("⚠️ NOT REVIEWED: the reviewer failed. Check every item against the transcript.")
