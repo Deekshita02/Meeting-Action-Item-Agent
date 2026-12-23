@@ -37,6 +37,19 @@ flowchart TD
 Every run (success or failure) is logged to `agent_runs.log` with an input
 hash, latency, token counts, and outcome — so a failure can be looked up
 and reproduced without storing full transcript text in the log.
+## Reviewer failure handling
+
+If the reviewer call errors, times out (30s) or returns an unreadable reply,
+the run is marked `not_reviewed`. The UI shows a warning and needs an extra
+confirmation before anything can be saved.
+
+Failure tests (no API key needed): `pip install pytest`, then `python -m pytest -q`.
+
+The "Preview 'not reviewed' warning" checkbox in the app shows this screen
+without a real reviewer failure.
+
+Latest live eval after this change: 36/36 checks, 12/12 cases, 2.11s average
+latency (one run).
 
 ## Setup
 
