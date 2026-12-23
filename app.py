@@ -76,7 +76,7 @@ if result is not None:
 
         st.subheader("Review before approving")
         run_id = st.session_state.run_id
-        if st.checkbox("Demo: simulate reviewer failure", key=f"sim_{run_id}"):
+        if st.checkbox("Preview 'not reviewed' warning", key=f"sim_{run_id}"):
             result = replace(result, review_status="not_reviewed")
         can_save = True
         if result.review_status == "not_reviewed":
