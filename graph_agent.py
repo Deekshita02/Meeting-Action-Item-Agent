@@ -9,6 +9,7 @@ quota errors (429) are NOT retried because waiting seconds can't fix them.
 import os
 import json
 import time
+import logging
 from typing import TypedDict, List, Optional
 
 from google import genai
@@ -74,11 +75,15 @@ class GraphState(TypedDict):
     approved: bool
     iteration: int
     review_error: Optional[str]
+    review_status: str
 
 
 def _get_client():
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-    return genai.Client(api_key=api_key) if api_key else None
+    return genai.Client(
+        api_key=api_key,
+        http_options=genai_types.HttpOptions(timeout=30_000),  # milliseconds
+    ) if api_key else None
 
 
 def extractor(state: GraphState) -> dict:
@@ -123,23 +128,30 @@ def reviewer(state: GraphState) -> dict:
             if text.startswith("json"):
                 text = text[4:]
         review = json.loads(text)
-        issues = []
-        for i in review.get("issues", []):
-            if isinstance(i, dict) and i.get("type") in valid_types:
-                issues.append(f"{i['type']}: {i.get('item', '')} - {i.get('fix', '')}")
+        # Anything we can't read as a clear verdict is NOT an approval.
+        found = review.get("issues") if isinstance(review, dict) else None
+        if not isinstance(found, list):
+            raise ValueError("reviewer reply has no 'issues' list")
+        if any(not isinstance(i, dict) or i.get("type") not in valid_types for i in found):
+            raise ValueError("reviewer reply has an unrecognised issue")
+        if not found and not isinstance(review.get("approved"), bool):
+            raise ValueError("reviewer reply has no verdict")
+        issues = [f"{i['type']}: {i.get('item', '')} - {i.get('fix', '')}" for i in found]
         # No confirmed issues means approved, even if the model contradicted itself.
-        approved = len(issues) == 0
-        return {"approved": approved, "issues": issues, "review_error": None}
+        return {"approved": not issues, "issues": issues, "review_error": None,
+                "review_status": "flagged" if issues else "passed"}
     except Exception as e:
-        # Fail open: if the reviewer breaks, keep the original extraction.
-        return {"approved": True, "issues": [], "review_error": str(e)}
+        # Fail closed: keep the extraction, but mark it as not reviewed.
+        logging.info(json.dumps({"event": "review_failed", "error_type": type(e).__name__}))
+        return {"approved": False, "issues": [], "review_error": str(e),
+                "review_status": "not_reviewed"}
 
 
 def route_after_review(state: GraphState) -> str:
     result = state["result"]
     if result is None or not result.success:
         return END
-    if state["approved"]:
+    if state["approved"] or state["review_error"]:
         return END
     if state["iteration"] > MAX_REVISIONS:
         return END
@@ -164,10 +176,13 @@ def extract_with_review(transcript: str) -> RunResult:
     final = graph_app.invoke({
         "transcript": transcript, "result": None, "issues": [],
         "approved": False, "iteration": 0, "review_error": None,
+        "review_status": "not_reviewed",
     })
     result = final["result"]
     result.latency_seconds = time.time() - start
     result.review_rounds = final["iteration"]
+    result.review_status = final["review_status"]
+    result.review_issues = final["issues"]
     if result.success and not final["approved"] and final["issues"]:
         result.unclear_mentions = list(result.unclear_mentions) + [
             f"Reviewer flagged: {i}" for i in final["issues"]

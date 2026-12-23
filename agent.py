@@ -80,6 +80,9 @@ class RunResult:
     output_tokens: int = 0
     error: Optional[str] = None
     raw_response: Optional[str] = None
+    # "not_required" | "passed" | "flagged" | "not_reviewed" (safe default)
+    review_status: str = "not_reviewed"
+    review_issues: list = field(default_factory=list)
 
 
 def _validate_schema(data: dict) -> Optional[str]:
